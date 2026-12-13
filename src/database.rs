@@ -553,6 +553,32 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+// Separate index entries may satisfy equality filters, but all bounds of a
+// range on one property must be satisfied by a single indexed value.
+fn collect_range_bounds<'a>(
+    filter: &'a FilterType,
+    groups: &mut HashMap<&'a str, Vec<(i32, &'a Value)>>,
+) {
+    match filter {
+        FilterType::PropertyFilter(f) if matches!(f.op, 1..=4) => {
+            if let (Some(property), Some(value)) = (&f.property, &f.value)
+                && property.name != "__key__"
+            {
+                groups
+                    .entry(&property.name)
+                    .or_default()
+                    .push((f.op, value));
+            }
+        }
+        FilterType::CompositeFilter(f) if f.op == 1 => {
+            for child in f.filters.iter().filter_map(|f| f.filter_type.as_ref()) {
+                collect_range_bounds(child, groups);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn values_match_filter<'a>(
     entity_values: impl IntoIterator<Item = &'a Value>,
     filter_value: &Value,
@@ -1920,6 +1946,8 @@ pub struct DatastoreStorage {
     pub indexes: PropertyIndex,
     // Active transactions
     pub transactions: HashMap<String, TransactionState>,
+    // Only identifiers survive an aborted commit, not its read set or snapshot.
+    aborted_transactions: std::collections::VecDeque<(String, String, String)>,
     // Versions share entity allocations with the live store. Deleted versions
     // are tombstones, so a historical read cannot resurrect a deleted entity.
     history: BTreeMap<Arc<KeyStruct>, Vec<HistoricalVersion>>,
@@ -2469,6 +2497,31 @@ impl DatastoreStorage {
         Ok(())
     }
 
+    pub(crate) fn abort_transaction(&mut self, id: &str) {
+        if let Some(tx) = self.transactions.remove(id) {
+            // Clients may abandon an aborted transaction without rolling it back.
+            const MAX_RECENT_ABORTS: usize = 4096;
+            if self.aborted_transactions.len() == MAX_RECENT_ABORTS {
+                self.aborted_transactions.pop_front();
+            }
+            self.aborted_transactions
+                .push_back((id.to_owned(), tx.project_id, tx.database_id));
+        }
+    }
+
+    pub(crate) fn rollback_aborted(&mut self, id: &str, project: &str, database: &str) -> bool {
+        if let Some(index) = self
+            .aborted_transactions
+            .iter()
+            .position(|(i, p, d)| i == id && p == project && d == database)
+        {
+            self.aborted_transactions.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clean_transaction(&mut self, transaction_id: &str) {
         // clean up the transaction state
         self.transactions.remove(transaction_id);
@@ -2735,13 +2788,29 @@ impl DatastoreStorage {
                 // AND = 1, OR = 2
                 match composity_filter.op {
                     1 => {
-                        // AND we can translate to ALL are true
-                        composity_filter
+                        let all_match = composity_filter
                             .filters
                             .iter()
                             .filter_map(|filter| filter.filter_type.as_ref())
                             .all(|filter_type| {
                                 DatastoreStorage::apply_filter(entity_metadata, filter_type)
+                            });
+                        if !all_match {
+                            return false;
+                        }
+                        let mut groups = HashMap::new();
+                        collect_range_bounds(filter, &mut groups);
+                        groups
+                            .into_iter()
+                            .filter(|(_, bounds)| bounds.len() > 1)
+                            .all(|(name, bounds)| {
+                                projected_index_values(&entity_metadata.entity.properties, name)
+                                    .into_iter()
+                                    .any(|v| {
+                                        bounds
+                                            .iter()
+                                            .all(|(op, bound)| values_match_filter([v], bound, *op))
+                                    })
                             })
                     }
                     2 => {

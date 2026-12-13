@@ -15,7 +15,8 @@ The repository includes a comprehensive test suite that runs against both this c
 *   **Mutations**: Full support for `Insert`, `Update`, `Upsert`, and `Delete` operations.
 *   **Transactions**: Implements `BeginTransaction`, `Commit`, and `Rollback`.
 *   **Querying**: Supports property filters (`=`, `!=`, `<`, `>`, etc.) and composite filters.
-*   **Aggregation Queries**: Supports `COUNT`, `SUM`, and `AVG` aggregations.
+*   **GQL**: `RunQuery` accepts a subset of GQL `SELECT` over REST and gRPC, including projections, `DISTINCT [ON]`, comparisons, `AND`/`OR`, ordering, limits, offsets, and named or positional bindings. For example, use `SELECT * FROM Task WHERE done = @done`. Inline literals require `allowLiterals: true`. Unsupported syntax returns `INVALID_ARGUMENT`; the server does not fall back to an unfiltered query.
+*   **Aggregation Queries**: Supports `COUNT`, `SUM`, and `AVG` through a structured `RunAggregationQuery` request, not aggregation GQL.
 *   **ID Management**: Implements `AllocateIds` and `ReserveIds`.
 *   **Data Import**: An HTTP endpoint to import data from official Datastore exports (`POST /v1/projects/{projectId}:import` with `inputUrl`; add `databaseId` to land the entities in a named database instead of the default one).
 *   **HTTP REST API**: Implements the public Google Datastore REST API v1 at `POST /v1/projects/{projectId}:{method}` for `lookup`, `runQuery`, `runAggregationQuery`, `commit`, `beginTransaction`, `rollback`, `allocateIds`, `reserveIds`, and `import` (`export` currently returns `501 Not Implemented`). Browser clients are supported via permissive CORS.
