@@ -2,21 +2,21 @@ class DatastoreEmulator < Formula
   desc "Google Cloud Datastore emulator written in Rust"
   homepage "https://github.com/guibeira/datastore-emulator"
   license "MIT"
-  version "0.1.14"
+  version "0.1.15"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.14/datastore-emulator-0.1.14-aarch64-apple-darwin.tar.gz"
-      sha256 "cb29ca67ab62077a8d5cf06974475abddf881aa519efcf4f53ac1165769fdad8"
+      url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.15/datastore-emulator-0.1.15-aarch64-apple-darwin.tar.gz"
+      sha256 "111337512393fbfd1b8fa11b0365dc66e0d95441d149a56dd3159851366b5a2d"
     else
-      url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.14/datastore-emulator-0.1.14-x86_64-apple-darwin.tar.gz"
-      sha256 "9eed296b86f537a847773f3d4103847729c5ad2d20a5b2a162d1b5bf49258f82"
+      url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.15/datastore-emulator-0.1.15-x86_64-apple-darwin.tar.gz"
+      sha256 "51879ab840b5ea0fdcb27f096d49178f8d3571500b83c9bc673236065c578e62"
     end
   end
 
   on_linux do
-    url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.14/datastore-emulator-0.1.14-x86_64-unknown-linux-gnu.tar.gz"
-    sha256 "b322e1aa51a9c1f16362c5f58d45602a6b20d2122150879a1792d32cad97d1b1"
+    url "https://github.com/guibeira/datastore-emulator/releases/download/v0.1.15/datastore-emulator-0.1.15-x86_64-unknown-linux-gnu.tar.gz"
+    sha256 "fb7cbaed096590b1dbb5041974bf06af9e8270df96cb9f946823c54c3e24b459"
   end
 
   def install
