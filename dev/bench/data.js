@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797301292027,
+  "lastUpdate": 1797301293774,
   "repoUrl": "https://github.com/guibeira/datastore-emulator",
   "entries": {
     "Datastore Emulator Benchmark": [
@@ -6910,6 +6910,90 @@ window.BENCHMARK_DATA = {
             "value": 5.31,
             "unit": "x",
             "extra": "Java p50 0.00379115 s / Rust p50 0.000714419 s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "github-actions[bot]@users.noreply.github.com",
+            "name": "github-actions[bot]",
+            "username": "github-actions[bot]"
+          },
+          "committer": {
+            "email": "github-actions[bot]@users.noreply.github.com",
+            "name": "github-actions[bot]",
+            "username": "github-actions[bot]"
+          },
+          "distinct": true,
+          "id": "e2674fa9a4b29730692fad9c06292783ad58d62b",
+          "message": "chore(release): v0.1.15",
+          "timestamp": "2026-12-15T01:26:17Z",
+          "tree_id": "57842ce20cc3cb41cf3984c07a8d0d7b8838726e",
+          "url": "https://github.com/guibeira/datastore-emulator/commit/e2674fa9a4b29730692fad9c06292783ad58d62b"
+        },
+        "date": 1797301293350,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "Bulk Insert (50) (Java/Rust) - p50 speedup",
+            "value": 18.44,
+            "unit": "x",
+            "extra": "Java p50 0.026094 s / Rust p50 0.00141538 s"
+          },
+          {
+            "name": "Cursor Pagination (5x100) (Java/Rust) - p50 speedup",
+            "value": 14.01,
+            "unit": "x",
+            "extra": "Java p50 0.172438 s / Rust p50 0.0123099 s"
+          },
+          {
+            "name": "Get (Java/Rust) - p50 speedup",
+            "value": 7.44,
+            "unit": "x",
+            "extra": "Java p50 0.00136142 s / Rust p50 0.000183075 s"
+          },
+          {
+            "name": "Get Multi (100) (Java/Rust) - p50 speedup",
+            "value": 2.99,
+            "unit": "x",
+            "extra": "Java p50 0.00387085 s / Rust p50 0.00129554 s"
+          },
+          {
+            "name": "Mixed (get, get_multi, update, query) (Java/Rust) - p50 speedup",
+            "value": 52.18,
+            "unit": "x",
+            "extra": "Java p50 0.138534 s / Rust p50 0.00265471 s"
+          },
+          {
+            "name": "Query Filter+Order (5k) (Java/Rust) - p50 speedup",
+            "value": 20.56,
+            "unit": "x",
+            "extra": "Java p50 0.033273 s / Rust p50 0.00161829 s"
+          },
+          {
+            "name": "Simple Query (Java/Rust) - p50 speedup",
+            "value": 352.07,
+            "unit": "x",
+            "extra": "Java p50 0.114529 s / Rust p50 0.000325296 s"
+          },
+          {
+            "name": "Single Insert (Java/Rust) - p50 speedup",
+            "value": 12.97,
+            "unit": "x",
+            "extra": "Java p50 0.00252568 s / Rust p50 0.000194713 s"
+          },
+          {
+            "name": "Transaction RMW (Java/Rust) - p50 speedup",
+            "value": 4.62,
+            "unit": "x",
+            "extra": "Java p50 0.00383622 s / Rust p50 0.000830077 s"
+          },
+          {
+            "name": "Update (Java/Rust) - p50 speedup",
+            "value": 8.35,
+            "unit": "x",
+            "extra": "Java p50 0.00382509 s / Rust p50 0.000458215 s"
           }
         ]
       }
