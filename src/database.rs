@@ -122,21 +122,32 @@ fn compare_values(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn sort_value(value: &Value, descending: bool) -> Option<&Value> {
-    if value.exclude_from_indexes {
-        return None;
-    }
-
-    match &value.value_type {
-        Some(ValueType::ArrayValue(array)) => {
-            let indexed_values = array.values.iter().filter(|v| !v.exclude_from_indexes);
-            if descending {
-                indexed_values.max_by(|a, b| compare_values(a, b))
-            } else {
-                indexed_values.min_by(|a, b| compare_values(a, b))
-            }
+/// Pick the same index entry for sorting, order eligibility and cursor positions.
+fn order_value<'a>(
+    properties: &'a HashMap<String, Value>,
+    name: &str,
+    descending: bool,
+) -> Option<&'a Value> {
+    fn extreme<'a>(values: impl Iterator<Item = &'a Value>, descending: bool) -> Option<&'a Value> {
+        let indexed = values.filter(|v| !v.exclude_from_indexes);
+        if descending {
+            indexed.max_by(|a, b| compare_values(a, b))
+        } else {
+            indexed.min_by(|a, b| compare_values(a, b))
         }
-        _ => Some(value),
+    }
+    match properties.get(name) {
+        Some(v) if v.exclude_from_indexes => None,
+        Some(Value {
+            value_type: Some(ValueType::ArrayValue(a)),
+            ..
+        }) => extreme(a.values.iter(), descending),
+        Some(v) => Some(v),
+        None if name.contains('.') => extreme(
+            resolve_nested_property(properties, name).into_iter(),
+            descending,
+        ),
+        None => None,
     }
 }
 
@@ -171,6 +182,10 @@ fn resolve_property_path_recursive<'a>(
         return Vec::new();
     };
 
+    if value.exclude_from_indexes {
+        return Vec::new();
+    }
+
     // If this is the last part of the path, return the value(s)
     if remaining_parts.is_empty() {
         return match &value.value_type {
@@ -189,7 +204,9 @@ fn resolve_property_path_recursive<'a>(
             // Array of values - for each element that is an entity, recurse and collect results
             let mut results = Vec::with_capacity(array.values.len());
             for item in &array.values {
-                if let Some(ValueType::EntityValue(entity)) = &item.value_type {
+                if !item.exclude_from_indexes
+                    && let Some(ValueType::EntityValue(entity)) = &item.value_type
+                {
                     results.extend(resolve_property_path_recursive(
                         &entity.properties,
                         remaining_parts,
@@ -1430,18 +1447,8 @@ fn compare_query_candidates(
             continue;
         }
 
-        let a_val = a
-            .entity_metadata
-            .entity
-            .properties
-            .get(prop_name)
-            .and_then(|v| sort_value(v, descending));
-        let b_val = b
-            .entity_metadata
-            .entity
-            .properties
-            .get(prop_name)
-            .and_then(|v| sort_value(v, descending));
+        let a_val = order_value(&a.entity_metadata.entity.properties, prop_name, descending);
+        let b_val = order_value(&b.entity_metadata.entity.properties, prop_name, descending);
 
         let ordering = match (a_val, b_val) {
             (Some(a), Some(b)) => compare_values(a, b),
@@ -1497,11 +1504,11 @@ impl<'a> SortView<'a> {
         let mut values = Vec::with_capacity(candidates.len() * names.len());
         for candidate in candidates {
             let properties = &candidate.entity_metadata.entity.properties;
-            values.extend(names.iter().map(|(name, descending)| {
-                properties
-                    .get(*name)
-                    .and_then(|value| sort_value(value, *descending))
-            }));
+            values.extend(
+                names
+                    .iter()
+                    .map(|(name, descending)| order_value(properties, name, *descending)),
+            );
         }
 
         Self {
@@ -1607,7 +1614,7 @@ fn encode_cursor(position: Option<&QueryCandidate>, order: &[PropertyOrder]) -> 
                 return None;
             }
             let descending = order_by.direction == property_order::Direction::Descending as i32;
-            let value = sort_value(entity.properties.get(&property.name)?, descending)?;
+            let value = order_value(&entity.properties, &property.name, descending)?;
             Some((&property.name, value))
         })
     };
@@ -1866,13 +1873,12 @@ fn has_indexed_order_values(candidate: &QueryCandidate, order: &[PropertyOrder])
             return true;
         }
         let descending = order_by.direction == property_order::Direction::Descending as i32;
-        candidate
-            .entity_metadata
-            .entity
-            .properties
-            .get(name)
-            .and_then(|v| sort_value(v, descending))
-            .is_some()
+        order_value(
+            &candidate.entity_metadata.entity.properties,
+            name,
+            descending,
+        )
+        .is_some()
     })
 }
 
@@ -1957,13 +1963,15 @@ fn expand_projection_rows(
             if names.contains(&property.name.as_str()) {
                 return None;
             }
-            let value = source.entity.properties.get(&property.name)?;
-            // Ordering needs one indexed value; distinct signatures need the full value.
-            let retained = if distinct_on.iter().any(|p| p.name == property.name) {
+            let descending = order_by.direction == property_order::Direction::Descending as i32;
+            let properties = &source.entity.properties;
+            // Distinct signatures retain the full value if it is stored directly.
+            let retained = if distinct_on.iter().any(|p| p.name == property.name)
+                && let Some(value) = properties.get(&property.name)
+            {
                 value
             } else {
-                let descending = order_by.direction == property_order::Direction::Descending as i32;
-                sort_value(value, descending)?
+                order_value(properties, &property.name, descending)?
             };
             Some((property.name.clone(), retained.clone()))
         })

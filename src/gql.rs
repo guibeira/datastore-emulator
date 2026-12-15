@@ -31,7 +31,10 @@ fn tokens(mut s: &str) -> Result<Vec<&str>> {
                     return Err(invalid("Unterminated GQL quote"));
                 };
                 i += 1;
-                if b == first {
+                if b == b'\\' {
+                    // The escaped byte cannot end the token. Decode it in unquote.
+                    i += 1;
+                } else if b == first {
                     if bytes.get(i) == Some(&first) {
                         i += 1
                     } else {
@@ -79,9 +82,38 @@ fn tokens(mut s: &str) -> Result<Vec<&str>> {
     Ok(out)
 }
 
-fn unquote(token: &str) -> String {
-    let delimiter = &token[..1];
-    token[1..token.len() - 1].replace(&delimiter.repeat(2), delimiter)
+fn unquote(token: &str) -> Result<String> {
+    let delimiter = char::from(token.as_bytes()[0]);
+    let mut chars = token[1..token.len() - 1].chars();
+    let mut value = String::with_capacity(token.len() - 2);
+    while let Some(c) = chars.next() {
+        let decoded = match c {
+            '\\' => match chars.next() {
+                Some('0') => '\0',
+                Some('b') => '\x08',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('Z') => '\x1a',
+                Some(c @ ('\\' | '\'' | '"' | '`')) => c,
+                // GQL keeps the backslash on escaped LIKE wildcards.
+                Some(c @ ('%' | '_')) => {
+                    value.push('\\');
+                    c
+                }
+                _ => return Err(invalid("Invalid GQL escape")),
+            },
+            c if c == delimiter => {
+                if chars.next() != Some(delimiter) {
+                    return Err(invalid("Invalid GQL quote"));
+                }
+                c
+            }
+            c => c,
+        };
+        value.push(decoded);
+    }
+    Ok(value)
 }
 
 struct Parser<'a> {
@@ -122,7 +154,7 @@ impl<'a> Parser<'a> {
     fn name(&mut self) -> Result<String> {
         let s = self.next()?;
         if s.starts_with('`') {
-            Ok(unquote(s))
+            unquote(s)
         } else if (s.as_bytes()[0].is_ascii_alphabetic() || s.starts_with(['_', '$']))
             && ![
                 "AGGREGATE",
@@ -209,7 +241,7 @@ impl<'a> Parser<'a> {
             return Err(invalid("Literals are not allowed in this GQL query"));
         }
         let ty = if token.starts_with(['\'', '"']) {
-            ValueType::StringValue(unquote(token))
+            ValueType::StringValue(unquote(token)?)
         } else if token.eq_ignore_ascii_case("TRUE") || token.eq_ignore_ascii_case("FALSE") {
             ValueType::BooleanValue(token.eq_ignore_ascii_case("TRUE"))
         } else if token.eq_ignore_ascii_case("NULL") {
@@ -225,7 +257,7 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(")")?;
                     self.expect(",")?;
-                    unquote(token)
+                    unquote(token)?
                 } else {
                     self.namespace.to_owned()
                 };
@@ -235,7 +267,7 @@ impl<'a> Parser<'a> {
                 self.expect(",")?;
                 let id = self.next()?;
                 let id_type = if id.starts_with(['\'', '"']) {
-                    IdType::Name(unquote(id))
+                    IdType::Name(unquote(id)?)
                 } else {
                     IdType::Id(id.parse().map_err(|_| invalid("Invalid GQL key ID"))?)
                 };
@@ -248,20 +280,22 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(")")?;
-            ValueType::KeyValue(Key {
+            let key = Key {
                 path,
                 partition_id: Some(PartitionId {
                     namespace_id,
                     ..Default::default()
                 }),
-            })
+            };
+            crate::core::validate_complete_key(&key)?;
+            ValueType::KeyValue(key)
         } else if token.eq_ignore_ascii_case("DATETIME") {
             self.expect("(")?;
             let s = self.next()?;
             if !s.starts_with(['\'', '"']) {
                 return Err(invalid("Expected quoted DATETIME"));
             }
-            let t = chrono::DateTime::parse_from_rfc3339(&unquote(s))
+            let t = chrono::DateTime::parse_from_rfc3339(&unquote(s)?)
                 .map_err(|_| invalid("Invalid GQL timestamp"))?;
             self.expect(")")?;
             ValueType::TimestampValue(pbjson_types::Timestamp {

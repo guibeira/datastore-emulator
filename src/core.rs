@@ -133,6 +133,29 @@ fn validate_key_path(key: &Key) -> Result<(), Status> {
     Ok(())
 }
 
+pub(crate) fn validate_complete_key(key: &Key) -> Result<(), Status> {
+    validate_key_path(key)?;
+    for element in &key.path {
+        match &element.id_type {
+            None => {
+                return Err(Status::invalid_argument(
+                    "Key path element must not be incomplete.",
+                ));
+            }
+            Some(IdType::Id(0)) => {
+                return Err(Status::invalid_argument("Key path id must not be zero."));
+            }
+            Some(IdType::Name(name)) if name.is_empty() => {
+                return Err(Status::invalid_argument(
+                    "The key path element name is the empty string.",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Names matching `^__.*__$` are reserved by Datastore.
 fn is_reserved_property_name(name: &str) -> bool {
     name.len() >= 4 && name.starts_with("__") && name.ends_with("__")
@@ -447,25 +470,7 @@ pub async fn lookup(
         req.read_options
     );
     for key in &mut req.keys {
-        validate_key_path(key)?;
-        for element in &key.path {
-            match &element.id_type {
-                None => {
-                    return Err(Status::invalid_argument(
-                        "Key path element must not be incomplete.",
-                    ));
-                }
-                Some(IdType::Id(0)) => {
-                    return Err(Status::invalid_argument("Key path id must not be zero."));
-                }
-                Some(IdType::Name(name)) if name.is_empty() => {
-                    return Err(Status::invalid_argument(
-                        "The key path element name is the empty string.",
-                    ));
-                }
-                _ => {}
-            }
-        }
+        validate_complete_key(key)?;
         normalize_key_partition(key, &req.project_id, &req.database_id);
         check_request_database(&req.database_id, key.partition_id.as_ref())?;
     }

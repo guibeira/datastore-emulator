@@ -437,3 +437,55 @@ async fn gql_membership_and_ancestor_operators_validate_bound_values() {
         }
     }
 }
+
+#[tokio::test]
+async fn projection_retains_nested_order_values_until_the_cursor_is_built() {
+    let store = Store::default();
+    let embedded = |b| json!({"entityValue":{"properties":{"b":{"integerValue":b}}}});
+    let mut excluded = embedded(1);
+    excluded["excludeFromIndexes"] = json!(true);
+    for (name, a) in [
+        (
+            "z",
+            json!({"arrayValue":{"values":[embedded(3), embedded(9)]}}),
+        ),
+        ("a", embedded(6)),
+        (
+            "b",
+            json!({"arrayValue":{"values":[excluded, embedded(8)]}}),
+        ),
+    ] {
+        put(
+            &store,
+            "",
+            name,
+            json!({"a":a,"label":{"stringValue":name}}),
+        )
+        .await;
+    }
+    for (direction, expected) in [("ASC", ["z", "a", "b"]), ("DESC", ["z", "b", "a"])] {
+        let page = core::run_query(&store, request(json!({"gqlQuery":{
+            "queryString":format!("SELECT label FROM User ORDER BY a.b {direction} LIMIT 1"), "allowLiterals":true
+        }}))).await.unwrap();
+        let first = page.batch.unwrap();
+        let mut query = page.query.unwrap();
+        query.start_cursor = first.end_cursor;
+        query.limit = None;
+        let rest = core::run_query(&store, request(json!({"query":query})))
+            .await
+            .unwrap()
+            .batch
+            .unwrap();
+        let names: Vec<_> = first
+            .entity_results
+            .into_iter()
+            .chain(rest.entity_results)
+            .map(|row| {
+                let properties = row.entity.unwrap().properties;
+                assert_eq!(properties.len(), 1);
+                serde_json::to_value(&properties["label"]).unwrap()["stringValue"].clone()
+            })
+            .collect();
+        assert_eq!(names, expected, "{direction}");
+    }
+}
