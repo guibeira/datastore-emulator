@@ -63,7 +63,7 @@ fn invalid_transaction() -> Status {
     Status::invalid_argument("Invalid transaction.")
 }
 
-fn normalize_key_project(key: &mut Key, project: &str) {
+fn normalize_key_partition(key: &mut Key, project: &str, database: &str) {
     // Fully empty keys are exempt from the API's project normalization rule.
     if key.path.is_empty()
         && key.partition_id.as_ref().is_none_or(|partition| {
@@ -76,54 +76,82 @@ fn normalize_key_project(key: &mut Key, project: &str) {
     }
     let partition = key.partition_id.get_or_insert_with(Default::default);
     if partition.project_id.is_empty() {
+        if partition.database_id.is_empty() {
+            database.clone_into(&mut partition.database_id);
+        }
         project.clone_into(&mut partition.project_id);
     }
 }
 
-fn normalize_entity_projects(entity: &mut Entity, project: &str) {
+fn normalize_entity_partitions(entity: &mut Entity, project: &str, database: &str) {
     if let Some(key) = entity.key.as_mut() {
-        normalize_key_project(key, project);
+        normalize_key_partition(key, project, database);
     }
     for value in entity.properties.values_mut() {
-        normalize_value_projects(value, project);
+        normalize_value_partitions(value, project, database);
     }
 }
 
-fn normalize_value_projects(value: &mut Value, project: &str) {
+fn normalize_value_partitions(value: &mut Value, project: &str, database: &str) {
     match value.value_type.as_mut() {
-        Some(ValueType::KeyValue(key)) => normalize_key_project(key, project),
-        Some(ValueType::EntityValue(entity)) => normalize_entity_projects(entity, project),
+        Some(ValueType::KeyValue(key)) => normalize_key_partition(key, project, database),
+        Some(ValueType::EntityValue(entity)) => {
+            normalize_entity_partitions(entity, project, database)
+        }
         Some(ValueType::ArrayValue(array)) => {
             for value in &mut array.values {
-                normalize_value_projects(value, project);
+                normalize_value_partitions(value, project, database);
             }
         }
         _ => {}
     }
 }
 
-fn normalize_filter_projects(filter: &mut Filter, project: &str) {
+fn normalize_filter_partitions(filter: &mut Filter, project: &str, database: &str) {
     match filter.filter_type.as_mut() {
         Some(FilterType::PropertyFilter(filter)) => {
             if let Some(value) = filter.value.as_mut() {
-                normalize_value_projects(value, project);
+                normalize_value_partitions(value, project, database);
             }
         }
         Some(FilterType::CompositeFilter(filter)) => {
             for filter in &mut filter.filters {
-                normalize_filter_projects(filter, project);
+                normalize_filter_partitions(filter, project, database);
             }
         }
         None => {}
     }
 }
 
-fn validate_mutation_key(key: &Key) -> Result<(), Status> {
+fn validate_key_path(key: &Key) -> Result<(), Status> {
     if key.path.is_empty() {
         return Err(Status::invalid_argument("Key path is empty."));
     }
     if key.path.iter().any(|element| element.kind.is_empty()) {
         return Err(Status::invalid_argument("The kind is the empty string."));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_complete_key(key: &Key) -> Result<(), Status> {
+    validate_key_path(key)?;
+    for element in &key.path {
+        match &element.id_type {
+            None => {
+                return Err(Status::invalid_argument(
+                    "Key path element must not be incomplete.",
+                ));
+            }
+            Some(IdType::Id(0)) => {
+                return Err(Status::invalid_argument("Key path id must not be zero."));
+            }
+            Some(IdType::Name(name)) if name.is_empty() => {
+                return Err(Status::invalid_argument(
+                    "The key path element name is the empty string.",
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -224,7 +252,7 @@ fn mutation_key(operation: &Operation) -> Option<&Key> {
 
 fn validate_mutation(operation: &Operation) -> Result<(), Status> {
     if let Some(key) = mutation_key(operation) {
-        validate_mutation_key(key)?;
+        validate_key_path(key)?;
     }
     match operation {
         Operation::Insert(entity) | Operation::Update(entity) | Operation::Upsert(entity) => {
@@ -312,13 +340,19 @@ fn check_transactional_preconditions(
     Ok(())
 }
 
-/// Every key and partition in a request must name the request's database,
-/// like Cloud Datastore.
+/// An unqualified partition (possibly namespace-only) inherits the request's database.
+/// An explicit project with no database, however, names the default database.
 fn check_request_database(
     request_database: &str,
     partition: Option<&crate::google::datastore::v1::PartitionId>,
 ) -> Result<(), Status> {
-    let database = partition.map_or("", |p| p.database_id.as_str());
+    let Some(partition) = partition else {
+        return Ok(());
+    };
+    if partition.project_id.is_empty() && partition.database_id.is_empty() {
+        return Ok(());
+    }
+    let database = partition.database_id.as_str();
     if database == request_database {
         return Ok(());
     }
@@ -436,7 +470,8 @@ pub async fn lookup(
         req.read_options
     );
     for key in &mut req.keys {
-        normalize_key_project(key, &req.project_id);
+        validate_complete_key(key)?;
+        normalize_key_partition(key, &req.project_id, &req.database_id);
         check_request_database(&req.database_id, key.partition_id.as_ref())?;
     }
     let context = crate::read::context(
@@ -562,27 +597,34 @@ pub async fn run_query(
 ) -> Result<RunQueryResponse, Status> {
     let explain_requested = req.explain_options.is_some();
     let start = explain_requested.then(Instant::now);
-    let mut query_obj = match req.query_type {
-        Some(crate::google::datastore::v1::run_query_request::QueryType::Query(query)) => query,
-        _ => return Err(Status::invalid_argument("Missing or invalid query")),
+    use crate::google::datastore::v1::run_query_request::QueryType;
+    let namespace = req
+        .partition_id
+        .as_ref()
+        .map_or("", |p| p.namespace_id.as_str());
+    let (mut query_obj, translated) = match req.query_type {
+        Some(QueryType::Query(query)) => (query, None),
+        Some(QueryType::GqlQuery(gql)) => {
+            let query = crate::gql::parse(&gql, namespace)?;
+            (query.clone(), Some(query))
+        }
+        None => return Err(Status::invalid_argument("Missing or invalid query")),
     };
+    if query_obj.offset < 0 {
+        return Err(Status::invalid_argument("Offset must be non-negative."));
+    }
     if let Some(filter) = query_obj.filter.as_mut() {
-        normalize_filter_projects(filter, &req.project_id);
+        normalize_filter_partitions(filter, &req.project_id, &req.database_id);
     }
     // Datastore requires inequality filters to sort by the inequality
     // property first. If the client did not supply an explicit order,
     // inject an ascending implicit order for each inequality property.
     let order = effective_query_order(&query_obj);
 
-    let filter_type = query_obj
-        .filter
-        .as_ref()
-        .and_then(|f| f.filter_type.clone());
+    let filter_type = crate::database::prepare_filter(query_obj.filter.as_ref())?;
+    let cursors =
+        crate::database::QueryCursors::decode(&query_obj.start_cursor, &query_obj.end_cursor)?;
     check_request_database(&req.database_id, req.partition_id.as_ref())?;
-    let namespace = req
-        .partition_id
-        .as_ref()
-        .map_or("", |p| p.namespace_id.as_str());
     if query_obj.kind.is_empty() {
         validate_kindless_query(&query_obj)?;
     }
@@ -643,12 +685,11 @@ pub async fn run_query(
         candidates_prefiltered,
         query_obj.limit.as_ref().map(|v| v.value),
         query_obj.offset,
-        query_obj.start_cursor.clone(),
-        query_obj.end_cursor.clone(),
+        cursors,
         query_obj.projection.clone(),
         query_obj.distinct_on.clone(),
         order,
-    )?;
+    );
     batch.read_time = Some(
         context
             .time
@@ -690,7 +731,7 @@ pub async fn run_query(
 
     Ok(RunQueryResponse {
         transaction: context.transaction,
-        query: None,
+        query: translated,
         batch: Some(batch),
         explain_metrics,
     })
@@ -747,13 +788,13 @@ pub async fn commit(
                     TransformType::Increment(value)
                     | TransformType::Maximum(value)
                     | TransformType::Minimum(value),
-                ) => normalize_value_projects(value, &req.project_id),
+                ) => normalize_value_partitions(value, &req.project_id, &req.database_id),
                 Some(
                     TransformType::AppendMissingElements(array)
                     | TransformType::RemoveAllFromArray(array),
                 ) => {
                     for value in &mut array.values {
-                        normalize_value_projects(value, &req.project_id);
+                        normalize_value_partitions(value, &req.project_id, &req.database_id);
                     }
                 }
                 _ => {}
@@ -764,9 +805,11 @@ pub async fn commit(
                 Operation::Insert(entity)
                 | Operation::Update(entity)
                 | Operation::Upsert(entity) => {
-                    normalize_entity_projects(entity, &req.project_id);
+                    normalize_entity_partitions(entity, &req.project_id, &req.database_id);
                 }
-                Operation::Delete(key) => normalize_key_project(key, &req.project_id),
+                Operation::Delete(key) => {
+                    normalize_key_partition(key, &req.project_id, &req.database_id)
+                }
             }
             validate_mutation(operation)?;
             let partition = mutation_key(operation).and_then(|key| key.partition_id.as_ref());
@@ -795,7 +838,7 @@ pub async fn commit(
             ));
         }
         if transaction.conflicted {
-            storage.clean_transaction(tx_id);
+            storage.abort_transaction(tx_id);
             return Err(Status::aborted(
                 "too much contention on these datastore entities",
             ));
@@ -1011,6 +1054,9 @@ pub async fn rollback(
     };
 
     let mut storage = storage.write();
+    if storage.rollback_aborted(&transaction_id, &req.project_id, &req.database_id) {
+        return Ok(RollbackResponse {});
+    }
     if storage
         .transactions
         .get(&transaction_id)
@@ -1031,7 +1077,7 @@ pub async fn allocate_ids(
     mut req: AllocateIdsRequest,
 ) -> Result<AllocateIdsResponse, Status> {
     for key in &mut req.keys {
-        normalize_key_project(key, &req.project_id);
+        normalize_key_partition(key, &req.project_id, &req.database_id);
     }
     let mut storage = storage.write();
     let mut allocated_keys = Vec::new();
@@ -1069,7 +1115,7 @@ pub async fn reserve_ids(
     mut req: ReserveIdsRequest,
 ) -> Result<ReserveIdsResponse, Status> {
     for key in &mut req.keys {
-        normalize_key_project(key, &req.project_id);
+        normalize_key_partition(key, &req.project_id, &req.database_id);
     }
     let mut storage = storage.write();
     for key in &req.keys {
@@ -1160,11 +1206,17 @@ pub async fn run_aggregation_query(
         }
     };
 
+    let mut filter_type = None;
     if let Some(crate::google::datastore::v1::aggregation_query::QueryType::NestedQuery(query)) =
         aggregation_query.query_type.as_mut()
-        && let Some(filter) = query.filter.as_mut()
     {
-        normalize_filter_projects(filter, &req.project_id);
+        if query.offset < 0 {
+            return Err(Status::invalid_argument("Offset must be non-negative."));
+        }
+        if let Some(filter) = query.filter.as_mut() {
+            normalize_filter_partitions(filter, &req.project_id, &req.database_id);
+            filter_type = crate::database::prepare_filter(Some(filter))?;
+        }
     }
 
     // Empty aliases default to `property_N` (1-based position); duplicates are rejected.
@@ -1210,7 +1262,6 @@ pub async fn run_aggregation_query(
     let matching_entities: Vec<QueryCandidate> = match aggregation_query.query_type.as_ref() {
         Some(crate::google::datastore::v1::aggregation_query::QueryType::NestedQuery(query)) => {
             let order = effective_query_order(query);
-            let filter_type = query.filter.as_ref().and_then(|f| f.filter_type.clone());
 
             let (candidates, candidates_prefiltered): (
                 Box<dyn Iterator<Item = QueryCandidate> + '_>,
