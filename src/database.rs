@@ -18,7 +18,7 @@ use chrono::DateTime;
 use prost::Message;
 use rayon::iter::ParallelIterator;
 use rayon::prelude::*;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::sync::{Arc, atomic::AtomicI64};
 
@@ -551,6 +551,102 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         }
         _ => a.value_type == b.value_type,
     }
+}
+
+/// Put an OR nested under AND into disjunctive normal form once per query.
+/// This lets the evaluator enforce array range bounds within each complete
+/// conjunction, never between alternatives. Keep ordinary index plans intact.
+fn disjunctive_filter(filter: &FilterType) -> Result<Cow<'_, FilterType>, tonic::Status> {
+    use crate::google::datastore::v1::{CompositeFilter, composite_filter::Operator};
+    const MAX_DISJUNCTIONS: usize = 30;
+    fn mixed(f: &FilterType, under_and: bool) -> bool {
+        let FilterType::CompositeFilter(c) = f else {
+            return false;
+        };
+        (under_and && c.op == Operator::Or as i32)
+            || c.filters
+                .iter()
+                .filter_map(|child| child.filter_type.as_ref())
+                .any(|child| mixed(child, under_and || c.op == Operator::And as i32))
+    }
+    fn branches(f: &FilterType) -> Result<Vec<Vec<&FilterType>>, tonic::Status> {
+        let too_many =
+            || tonic::Status::invalid_argument("Query exceeds the limit of 30 disjunctions");
+        match f {
+            FilterType::CompositeFilter(c) if c.op == Operator::Or as i32 => {
+                let mut result = Vec::new();
+                for child in c
+                    .filters
+                    .iter()
+                    .filter_map(|child| child.filter_type.as_ref())
+                {
+                    let next = branches(child)?;
+                    if result.len() + next.len() > MAX_DISJUNCTIONS {
+                        return Err(too_many());
+                    }
+                    result.extend(next);
+                }
+                Ok(result)
+            }
+            FilterType::CompositeFilter(c) if c.op == Operator::And as i32 => {
+                let mut result = vec![Vec::new()];
+                for child in c
+                    .filters
+                    .iter()
+                    .filter_map(|child| child.filter_type.as_ref())
+                {
+                    let next = branches(child)?;
+                    if result.len() * next.len() > MAX_DISJUNCTIONS {
+                        return Err(too_many());
+                    }
+                    if let [one] = &next[..] {
+                        for prefix in &mut result {
+                            prefix.extend_from_slice(one);
+                        }
+                    } else {
+                        result = result
+                            .iter()
+                            .flat_map(|prefix| {
+                                next.iter().map(move |suffix| {
+                                    [prefix.as_slice(), suffix.as_slice()].concat()
+                                })
+                            })
+                            .collect();
+                    }
+                }
+                Ok(result)
+            }
+            _ => Ok(vec![vec![f]]),
+        }
+    }
+    if !mixed(filter, false) {
+        return Ok(Cow::Borrowed(filter));
+    }
+    let filters = branches(filter)?
+        .into_iter()
+        .map(|branch| Filter {
+            filter_type: Some(FilterType::CompositeFilter(CompositeFilter {
+                op: Operator::And as i32,
+                filters: branch
+                    .into_iter()
+                    .map(|f| Filter {
+                        filter_type: Some(f.clone()),
+                    })
+                    .collect(),
+            })),
+        })
+        .collect();
+    Ok(Cow::Owned(FilterType::CompositeFilter(CompositeFilter {
+        op: Operator::Or as i32,
+        filters,
+    })))
+}
+
+pub(crate) fn prepare_filter(filter: Option<&Filter>) -> Result<Option<FilterType>, tonic::Status> {
+    filter
+        .and_then(|f| f.filter_type.as_ref())
+        .map(|f| disjunctive_filter(f).map(Cow::into_owned))
+        .transpose()
 }
 
 // Separate index entries may satisfy equality filters, but all bounds of a
@@ -1564,6 +1660,24 @@ fn decode_cursor(cursor: &[u8]) -> Result<Option<QueryCandidate>, tonic::Status>
     }))
 }
 
+/// Decode both bounds before a read can create or observe a transaction.
+#[derive(Default)]
+pub(crate) struct QueryCursors<'a> {
+    start_bytes: &'a [u8],
+    start: Option<QueryCandidate>,
+    end: Option<QueryCandidate>,
+}
+
+impl<'a> QueryCursors<'a> {
+    pub(crate) fn decode(start: &'a [u8], end: &[u8]) -> Result<Self, tonic::Status> {
+        Ok(Self {
+            start_bytes: start,
+            start: decode_cursor(start)?,
+            end: decode_cursor(end)?,
+        })
+    }
+}
+
 /// Keeps the candidates after `start` and up to `end`, both cursor positions.
 /// Returns true when `end` removed candidates.
 fn retain_between_cursors(
@@ -1711,9 +1825,10 @@ fn candidate_matches_filter(
             .is_some_and(|key| match_prepared_key_filter(key, pkf));
     }
     match filter_type {
-        Some(filter_type) => {
-            DatastoreStorage::apply_filter(candidate.entity_metadata.as_ref(), filter_type)
-        }
+        Some(filter_type) => DatastoreStorage::matches_prepared_filter(
+            candidate.entity_metadata.as_ref(),
+            filter_type,
+        ),
         None => true,
     }
 }
@@ -2678,6 +2793,11 @@ impl DatastoreStorage {
     }
 
     pub fn apply_filter(entity_metadata: &EntityWithMetadata, filter: &FilterType) -> bool {
+        disjunctive_filter(filter)
+            .is_ok_and(|plan| Self::matches_prepared_filter(entity_metadata, &plan))
+    }
+
+    fn matches_prepared_filter(entity_metadata: &EntityWithMetadata, filter: &FilterType) -> bool {
         match filter {
             FilterType::PropertyFilter(property_filter) => {
                 if let Some(ref property) = property_filter.property {
@@ -2793,7 +2913,10 @@ impl DatastoreStorage {
                             .iter()
                             .filter_map(|filter| filter.filter_type.as_ref())
                             .all(|filter_type| {
-                                DatastoreStorage::apply_filter(entity_metadata, filter_type)
+                                DatastoreStorage::matches_prepared_filter(
+                                    entity_metadata,
+                                    filter_type,
+                                )
                             });
                         if !all_match {
                             return false;
@@ -2820,7 +2943,10 @@ impl DatastoreStorage {
                             .iter()
                             .filter_map(|filter| filter.filter_type.as_ref())
                             .any(|filter_type| {
-                                DatastoreStorage::apply_filter(entity_metadata, filter_type)
+                                DatastoreStorage::matches_prepared_filter(
+                                    entity_metadata,
+                                    filter_type,
+                                )
                             })
                     }
                     _ => {
@@ -3100,7 +3226,7 @@ impl DatastoreStorage {
                     .is_some_and(|key| match_prepared_key_filter(key, pkf))
             } else {
                 filter_type.is_none_or(|filter_type| {
-                    DatastoreStorage::apply_filter(entity_metadata.as_ref(), filter_type)
+                    DatastoreStorage::matches_prepared_filter(entity_metadata.as_ref(), filter_type)
                 })
             }
         };
@@ -3150,14 +3276,16 @@ impl DatastoreStorage {
         candidates_prefiltered: bool,
         limit: Option<i32>,
         offset: i32,
-        start_cursor: Vec<u8>,
-        end_cursor: Vec<u8>,
+        cursors: QueryCursors<'_>,
         projection: Vec<Projection>,
         distinct_on: Vec<PropertyReference>,
         order: Vec<PropertyOrder>,
-    ) -> Result<crate::google::datastore::v1::QueryResultBatch, tonic::Status> {
-        let start_position = decode_cursor(&start_cursor)?;
-        let end_position = decode_cursor(&end_cursor)?;
+    ) -> crate::google::datastore::v1::QueryResultBatch {
+        let QueryCursors {
+            start_bytes,
+            start: start_position,
+            end: end_position,
+        } = cursors;
         let prepared_key_filter = filter_type.and_then(try_prepare_key_filter);
 
         let limit = limit.filter(|value| *value >= 0);
@@ -3352,7 +3480,7 @@ impl DatastoreStorage {
         let end_cursor = match results.last() {
             Some(last) => last.cursor.clone(),
             None if skipped > 0 => skipped_cursor.clone(),
-            None if !start_cursor.is_empty() => start_cursor,
+            None if !start_bytes.is_empty() => start_bytes.to_vec(),
             None => encode_cursor(None, &order),
         };
 
@@ -3365,7 +3493,7 @@ impl DatastoreStorage {
             end_cursor.len()
         );
 
-        Ok(crate::google::datastore::v1::QueryResultBatch {
+        crate::google::datastore::v1::QueryResultBatch {
             entity_result_type,
             skipped_results: skipped as i32,
             read_time: None,
@@ -3374,7 +3502,7 @@ impl DatastoreStorage {
             entity_results: results,
             more_results: new_more_results_state as i32,
             end_cursor,
-        })
+        }
     }
 
     /// Filter, order, distinct and paginate candidates for an aggregation.
@@ -3450,7 +3578,8 @@ impl DatastoreStorage {
         distinct_on: Vec<PropertyReference>,
         order: Vec<PropertyOrder>,
     ) -> Result<crate::google::datastore::v1::QueryResultBatch, tonic::Status> {
-        let filter_type = filter.as_ref().and_then(|f| f.filter_type.clone());
+        let filter_type = prepare_filter(filter.as_ref())?;
+        let cursors = QueryCursors::decode(&start_cursor, &end_cursor)?;
         let (candidates, candidates_prefiltered) = self.query_candidates(
             &project_id_filter,
             &kind_name,
@@ -3458,18 +3587,17 @@ impl DatastoreStorage {
             &namespace,
             filter_type.as_ref(),
         );
-        Self::get_entities_from_candidates(
+        Ok(Self::get_entities_from_candidates(
             candidates,
             filter_type.as_ref(),
             candidates_prefiltered,
             limit,
             offset,
-            start_cursor,
-            end_cursor,
+            cursors,
             projection,
             distinct_on,
             order,
-        )
+        ))
     }
 
     pub fn update_indexes(&mut self, key_struct: &Arc<KeyStruct>, entity: &Entity) {
@@ -4288,13 +4416,11 @@ mod tests {
             false,
             Some(10),
             5,
+            QueryCursors::default(),
             vec![],
             vec![],
             vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
+        );
 
         assert_eq!(batch.skipped_results, 5);
         assert_eq!(batch.entity_results.len(), 10);
@@ -4316,13 +4442,11 @@ mod tests {
             false,
             Some(10),
             5,
+            QueryCursors::default(),
             vec![],
             vec![],
             vec![],
-            vec![],
-            vec![],
-        )
-        .unwrap();
+        );
 
         assert_eq!(batch.entity_results.len(), 10);
         assert_eq!(

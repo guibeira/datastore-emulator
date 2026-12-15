@@ -593,10 +593,14 @@ pub async fn run_query(
     let explain_requested = req.explain_options.is_some();
     let start = explain_requested.then(Instant::now);
     use crate::google::datastore::v1::run_query_request::QueryType;
+    let namespace = req
+        .partition_id
+        .as_ref()
+        .map_or("", |p| p.namespace_id.as_str());
     let (mut query_obj, translated) = match req.query_type {
         Some(QueryType::Query(query)) => (query, None),
         Some(QueryType::GqlQuery(gql)) => {
-            let query = crate::gql::parse(&gql)?;
+            let query = crate::gql::parse(&gql, namespace)?;
             (query.clone(), Some(query))
         }
         None => return Err(Status::invalid_argument("Missing or invalid query")),
@@ -612,15 +616,10 @@ pub async fn run_query(
     // inject an ascending implicit order for each inequality property.
     let order = effective_query_order(&query_obj);
 
-    let filter_type = query_obj
-        .filter
-        .as_ref()
-        .and_then(|f| f.filter_type.clone());
+    let filter_type = crate::database::prepare_filter(query_obj.filter.as_ref())?;
+    let cursors =
+        crate::database::QueryCursors::decode(&query_obj.start_cursor, &query_obj.end_cursor)?;
     check_request_database(&req.database_id, req.partition_id.as_ref())?;
-    let namespace = req
-        .partition_id
-        .as_ref()
-        .map_or("", |p| p.namespace_id.as_str());
     if query_obj.kind.is_empty() {
         validate_kindless_query(&query_obj)?;
     }
@@ -681,12 +680,11 @@ pub async fn run_query(
         candidates_prefiltered,
         query_obj.limit.as_ref().map(|v| v.value),
         query_obj.offset,
-        query_obj.start_cursor.clone(),
-        query_obj.end_cursor.clone(),
+        cursors,
         query_obj.projection.clone(),
         query_obj.distinct_on.clone(),
         order,
-    )?;
+    );
     batch.read_time = Some(
         context
             .time
@@ -1203,6 +1201,7 @@ pub async fn run_aggregation_query(
         }
     };
 
+    let mut filter_type = None;
     if let Some(crate::google::datastore::v1::aggregation_query::QueryType::NestedQuery(query)) =
         aggregation_query.query_type.as_mut()
     {
@@ -1211,6 +1210,7 @@ pub async fn run_aggregation_query(
         }
         if let Some(filter) = query.filter.as_mut() {
             normalize_filter_partitions(filter, &req.project_id, &req.database_id);
+            filter_type = crate::database::prepare_filter(Some(filter))?;
         }
     }
 
@@ -1257,7 +1257,6 @@ pub async fn run_aggregation_query(
     let matching_entities: Vec<QueryCandidate> = match aggregation_query.query_type.as_ref() {
         Some(crate::google::datastore::v1::aggregation_query::QueryType::NestedQuery(query)) => {
             let order = effective_query_order(query);
-            let filter_type = query.filter.as_ref().and_then(|f| f.filter_type.clone());
 
             let (candidates, candidates_prefiltered): (
                 Box<dyn Iterator<Item = QueryCandidate> + '_>,

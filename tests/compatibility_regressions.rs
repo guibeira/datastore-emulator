@@ -211,3 +211,229 @@ async fn one_indexed_array_element_must_satisfy_both_range_bounds() {
         "alex"
     );
 }
+
+#[tokio::test]
+async fn rejected_gql_cursor_does_not_open_a_transaction() {
+    let store = Store::default();
+    for bound in ["LIMIT", "OFFSET"] {
+        let err = core::run_query(
+            &store,
+            request(json!({
+                "readOptions":{"newTransaction":{"readWrite":{}}},
+                "gqlQuery":{"queryString":format!("SELECT * FROM User {bound} @cursor"),
+                    "namedBindings":{"cursor":{"cursor":"YmFk"}}}
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(store.read().transactions.is_empty(), "{bound}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_successful_gql_cursor_read_observes_the_query_scope() {
+    let store = Store::default();
+    let batch = core::run_query(&store, request(json!({"query":{"kind":[{"name":"User"}]}})))
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let valid = serde_json::to_value(batch).unwrap()["endCursor"].clone();
+    for (cursor, rejected) in [(json!("YmFk"), true), (valid, false)] {
+        let tx = core::begin_transaction(&store, request(json!({})))
+            .await
+            .unwrap();
+        let tx = serde_json::to_value(tx).unwrap()["transaction"].clone();
+        let result = core::run_query(&store, request(json!({"readOptions":{"transaction":tx},
+            "gqlQuery":{"queryString":"SELECT * FROM User OFFSET @c","namedBindings":{"c":{"cursor":cursor}}}
+        }))).await;
+        assert_eq!(
+            result.err().map(|e| e.code()),
+            rejected.then_some(Code::InvalidArgument)
+        );
+        put(&store, "", "changed", json!({})).await;
+        let commit = core::commit(
+            &store,
+            request(json!({"mode":"TRANSACTIONAL", "transaction":tx,
+            "mutations":[{"delete":key("other")}]})),
+        )
+        .await;
+        assert_eq!(
+            commit.err().map(|e| e.code()),
+            (!rejected).then_some(Code::Aborted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn array_range_bounds_follow_the_selected_or_branch() {
+    let store = Store::default();
+    put(
+        &store,
+        "",
+        "one",
+        json!({"p":{"arrayValue":{"values":[{"integerValue":1},{"integerValue":10}]}}}),
+    )
+    .await;
+    for (predicate, expected) in [
+        ("p > 5 AND (p < 3 OR p = 99)", 0),
+        ("(p < 3 OR p = 99) AND p > 5", 0),
+        ("(p > 5 OR p = 99) AND (p < 3 OR p = 99)", 0),
+        ("p > 5 AND (p < 3 OR p >= 10)", 1),
+        ("p > 5 AND (p < 3 OR p = 1)", 1),
+    ] {
+        let result = core::run_query(
+            &store,
+            request(json!({"gqlQuery":{
+                "queryString":format!("SELECT * FROM User WHERE {predicate}"),"allowLiterals":true
+            }})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.batch.unwrap().entity_results.len(),
+            expected,
+            "{predicate}"
+        );
+        let replay = core::run_query(&store, request(json!({"query":result.query})))
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.batch.unwrap().entity_results.len(),
+            expected,
+            "{predicate}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn distributed_or_plans_respect_the_disjunction_limit() {
+    for (alternatives, valid) in [(15, true), (16, false)] {
+        let choices = (0..alternatives)
+            .map(|n| format!("p = {n}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let result = core::run_query(
+            &Store::default(),
+            request(json!({"gqlQuery":{
+                "queryString":format!("SELECT * FROM User WHERE (p < 2 OR p > 4) AND ({choices})"),
+                "allowLiterals":true
+            }})),
+        )
+        .await;
+        assert_eq!(
+            result.err().map(|e| e.code()),
+            (!valid).then_some(Code::InvalidArgument)
+        );
+    }
+}
+
+#[tokio::test]
+async fn quoted_and_unquoted_dots_project_the_same_nested_property_as_google() {
+    let store = Store::default();
+    put(
+        &store,
+        "",
+        "one",
+        json!({"a":{"entityValue":{"properties":{"b":{"integerValue":3}}}}}),
+    )
+    .await;
+    for path in ["`a.b`", "a.b"] {
+        let result = core::run_query(
+            &store,
+            request(json!({"gqlQuery":{"queryString":format!("SELECT {path} FROM User")}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.query.unwrap().projection[0]
+                .property
+                .as_ref()
+                .unwrap()
+                .name,
+            "a.b"
+        );
+        assert_eq!(result.batch.unwrap().entity_results.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn gql_key_literals_inherit_namespace_unless_explicit() {
+    let store = Store::default();
+    let mut ns_key = key("one");
+    ns_key["partitionId"] = json!({"namespaceId":"ns"});
+    let mut default_key = key("one");
+    default_key["partitionId"] = json!({"projectId":"project"});
+    core::commit(
+        &store,
+        request(json!({"mode":"NON_TRANSACTIONAL","mutations":[{"upsert":{
+            "key":ns_key,"properties":{"reference":{"keyValue":default_key}}
+        }}]})),
+    )
+    .await
+    .unwrap();
+    for predicate in [
+        "__key__ = KEY(User,'one')",
+        "__key__ = KEY(NAMESPACE('ns'),User,'one')",
+        "reference = KEY(NAMESPACE(''),User,'one')",
+    ] {
+        let result = core::run_query(
+            &store,
+            request(json!({"partitionId":{"namespaceId":"ns"},"gqlQuery":{
+                "queryString":format!("SELECT * FROM User WHERE {predicate}"),"allowLiterals":true
+            }})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.batch.unwrap().entity_results.len(), 1, "{predicate}");
+    }
+}
+
+#[tokio::test]
+async fn gql_key_filter_rejects_an_explicit_default_namespace_in_a_named_query() {
+    let result = core::run_query(&Store::default(), request(json!({"partitionId":{"namespaceId":"ns"}, "gqlQuery":{
+        "queryString":"SELECT * FROM User WHERE __key__ = KEY(NAMESPACE(''),User,'one')", "allowLiterals":true
+    }}))).await;
+    assert_eq!(result.unwrap_err().code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn gql_membership_and_ancestor_operators_validate_bound_values() {
+    let store = Store::default();
+    put(&store, "", "one", json!({"score":{"integerValue":2}})).await;
+    let scalar = json!({"integerValue":2});
+    let array = json!({"arrayValue":{"values":[scalar]}});
+    let ancestor = json!({"keyValue":key("one")});
+    for (predicate, operand, rows) in [
+        ("score IN @x", scalar.clone(), Some(1)),
+        ("score IN @x", array.clone(), Some(1)),
+        ("score NOT IN @x", scalar.clone(), None),
+        ("score NOT IN @x", array, Some(0)),
+        ("score IN @x", json!({"arrayValue":{}}), None),
+        (
+            "score NOT IN @x",
+            json!({"arrayValue":{"values":vec![scalar.clone();11]}}),
+            None,
+        ),
+        ("score HAS ANCESTOR @x", ancestor.clone(), None),
+        ("__key__ HAS ANCESTOR @x", scalar, None),
+        ("__key__ HAS ANCESTOR @x", ancestor, Some(1)),
+    ] {
+        let result = core::run_query(&store, request(json!({"gqlQuery":{
+            "queryString":format!("SELECT * FROM User WHERE {predicate}"),"namedBindings":{"x":{"value":operand}}
+        }}))).await;
+        match rows {
+            Some(n) => assert_eq!(
+                result.unwrap().batch.unwrap().entity_results.len(),
+                n,
+                "{predicate}"
+            ),
+            None => assert_eq!(
+                result.unwrap_err().code(),
+                Code::InvalidArgument,
+                "{predicate}"
+            ),
+        }
+    }
+}

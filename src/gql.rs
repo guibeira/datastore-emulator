@@ -1,7 +1,7 @@
 //! Translate Datastore GQL SELECT queries to the same protobuf used by structured queries.
 use crate::google::datastore::v1::{
-    ArrayValue, CompositeFilter, Filter, GqlQuery, Key, KindExpression, Projection, PropertyFilter,
-    PropertyOrder, PropertyReference, Query, Value, composite_filter,
+    ArrayValue, CompositeFilter, Filter, GqlQuery, Key, KindExpression, PartitionId, Projection,
+    PropertyFilter, PropertyOrder, PropertyReference, Query, Value, composite_filter,
     filter::FilterType,
     gql_query_parameter::ParameterType,
     key::{PathElement, path_element::IdType},
@@ -88,6 +88,7 @@ struct Parser<'a> {
     input: std::vec::IntoIter<&'a str>,
     gql: &'a GqlQuery,
     kind: Option<String>,
+    namespace: &'a str,
 }
 
 impl<'a> Parser<'a> {
@@ -215,6 +216,19 @@ impl<'a> Parser<'a> {
             ValueType::NullValue(0)
         } else if token.eq_ignore_ascii_case("KEY") {
             self.expect("(")?;
+            let namespace_id =
+                if self.input.as_slice().get(1) == Some(&"(") && self.eat("NAMESPACE") {
+                    self.expect("(")?;
+                    let token = self.next()?;
+                    if !token.starts_with(['\'', '"']) {
+                        return Err(invalid("Expected a quoted GQL namespace"));
+                    }
+                    self.expect(")")?;
+                    self.expect(",")?;
+                    unquote(token)
+                } else {
+                    self.namespace.to_owned()
+                };
             let mut path = Vec::new();
             loop {
                 let kind = self.name()?;
@@ -236,7 +250,10 @@ impl<'a> Parser<'a> {
             self.expect(")")?;
             ValueType::KeyValue(Key {
                 path,
-                partition_id: Some(Default::default()),
+                partition_id: Some(PartitionId {
+                    namespace_id,
+                    ..Default::default()
+                }),
             })
         } else if token.eq_ignore_ascii_case("DATETIME") {
             self.expect("(")?;
@@ -343,9 +360,41 @@ impl<'a> Parser<'a> {
         } else {
             (self.path()?, self.operator()?, self.value(0)?)
         };
+        let property = self.property(&path);
+        let op = match (op, &value.value_type) {
+            (Operator::In | Operator::NotIn, Some(ValueType::ArrayValue(a)))
+                if a.values.is_empty() =>
+            {
+                return Err(invalid("Membership filters require a non-empty array"));
+            }
+            (Operator::NotIn, Some(ValueType::ArrayValue(a))) if a.values.len() > 10 => {
+                return Err(invalid("NOT IN supports at most ten values"));
+            }
+            (Operator::In | Operator::NotIn, Some(ValueType::ArrayValue(_))) => op,
+            // Google translates a scalar GQL IN to structured equality.
+            (Operator::In, Some(_)) => Operator::Equal,
+            (Operator::In | Operator::NotIn, _) => {
+                return Err(invalid("Expected an array operand"));
+            }
+            (Operator::HasAncestor, _)
+                if property.name != "__key__"
+                    || !matches!(value.value_type, Some(ValueType::KeyValue(_))) =>
+            {
+                return Err(invalid("HAS ANCESTOR requires __key__ and a key value"));
+            }
+            _ => op,
+        };
+        if property.name == "__key__"
+            && let Some(ValueType::KeyValue(key)) = &value.value_type
+            && key.partition_id.as_ref().map_or("", |p| &p.namespace_id) != self.namespace
+        {
+            return Err(invalid(
+                "Key filter namespace must match the query namespace",
+            ));
+        }
         Ok(Filter {
             filter_type: Some(FilterType::PropertyFilter(PropertyFilter {
-                property: Some(self.property(&path)),
+                property: Some(property),
                 op: op as i32,
                 value: Some(value),
             })),
@@ -479,11 +528,12 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn parse(gql: &GqlQuery) -> Result<Query> {
+pub(crate) fn parse(gql: &GqlQuery, namespace: &str) -> Result<Query> {
     Parser {
         input: tokens(&gql.query_string)?.into_iter(),
         gql,
         kind: None,
+        namespace,
     }
     .query()
 }
