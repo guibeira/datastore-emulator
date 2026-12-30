@@ -4,8 +4,8 @@
 # QEMU. Dependencies are cooked by cargo-chef into their own layer, which the
 # CI cache keeps until Cargo.lock changes.
 
-FROM --platform=$BUILDPLATFORM rust:1.88.0-bookworm AS chef
-RUN cargo install cargo-chef --locked --version 0.1.78
+FROM --platform=$BUILDPLATFORM rust:1.101.0-trixie AS chef
+RUN cargo install cargo-chef --locked --version 0.1.79
 WORKDIR /usr/src/app
 
 FROM chef AS planner
@@ -50,7 +50,7 @@ COPY benches ./benches
 RUN cargo build --release --locked --target "$(cat /rust-target)" \
     && install -D "target/$(cat /rust-target)/release/datastore-emulator" /out/datastore-emulator
 
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian13
 COPY --from=builder /out/datastore-emulator /usr/local/bin/datastore-emulator
 EXPOSE 8042
 ENTRYPOINT ["/usr/local/bin/datastore-emulator"]

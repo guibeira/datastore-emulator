@@ -38,11 +38,11 @@ pub fn create_router(state: AppState) -> Router {
         .route("/", get(healthcheck_handler))
         .route("/reset", post(reset_handler))
         .route(
-            "/v1/projects/:project_method",
+            "/v1/projects/{project_method}",
             post(crate::rest::datastore_method_handler),
         )
         .route(
-            "/v1/projects/:project_id/operations/:operation_id",
+            "/v1/projects/{project_id}/operations/{operation_id}",
             get(get_operation_status),
         )
         .layer(tower_http::cors::CorsLayer::permissive())

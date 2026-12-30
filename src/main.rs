@@ -1,4 +1,4 @@
-use axum::{body::Body, http::Request};
+use axum::{body::Body, http::Request, serve::ListenerExt};
 use clap::Parser;
 use datastore_emulator::{
     AppState, DatastoreEmulator, api::create_router,
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let storage_for_shutdown = emulator.storage.clone(); // Clone for the shutdown handler
 
-    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
         .set_serving::<DatastoreServer<DatastoreEmulator>>()
         .await;
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let datastore_service = DatastoreServer::new(emulator)
         .max_encoding_message_size(16 * 1024 * 1024) // 16 MB
         .max_decoding_message_size(16 * 1024 * 1024); // 16 MB
-    let grpc_path = format!("/{}/*rest", DatastoreServer::<DatastoreEmulator>::NAME);
+    let grpc_path = format!("/{}/{{*rest}}", DatastoreServer::<DatastoreEmulator>::NAME);
     let datastore_service =
         tower::ServiceExt::<Request<Body>>::map_response(datastore_service, |res| {
             res.map(Body::new)
@@ -70,15 +70,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let app = create_router(app_state.clone())
         .route_service(&grpc_path, datastore_service)
-        .route_service("/grpc.health.v1.Health/*rest", health_service);
+        .route_service("/grpc.health.v1.Health/{*rest}", health_service);
 
     tracing::info!(
         "Datastore emulator HTTP and gRPC listening on {}",
         listen_addr
     );
 
-    let listener = TcpListener::bind(listen_addr).await?;
-    let server = axum::serve(listener, app.into_make_service()).tcp_nodelay(true);
+    let listener = TcpListener::bind(listen_addr).await?.tap_io(|stream| {
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::trace!("Failed to set TCP_NODELAY: {}", e);
+        }
+    });
+    let server = axum::serve(listener, app.into_make_service());
 
     // --- Run the server with graceful shutdown ---
     tokio::select! {
