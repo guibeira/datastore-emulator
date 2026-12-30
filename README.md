@@ -25,7 +25,7 @@ The repository includes a comprehensive test suite that runs against both this c
 ## How to use
 
 ### Using Cargo
-Make sure you have Rust and Cargo installed on your system. You can install the Rust toolchain by following the instructions at [rustup.rs](https://rustup.rs/). Then, you can install the Rust Datastore emulator using Cargo:
+Make sure you have Rust 1.101 or later and Cargo installed on your system. You can install the Rust toolchain by following the instructions at [rustup.rs](https://rustup.rs/). Then, you can install the Rust Datastore emulator using Cargo:
 
 ```bash
 cargo install datastore-emulator
@@ -112,7 +112,7 @@ Open `http://localhost:8080` once both containers report ready. The emulator per
 ## Building from source
 
 Make sure you have the following prerequisites installed on your system:
- * Rust toolchain (using `rustup`)
+ * Rust toolchain 1.101 or later (using `rustup`)
  * protobuf compiler (`protoc`)
 
 ### Run the Rust Emulator
